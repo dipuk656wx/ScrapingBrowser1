@@ -10,9 +10,8 @@ import signal
 from config import Cofiguration
 from contextlib import asynccontextmanager
 
-# Global Chrome driver
-_global_driver = None
-_semaphore = asyncio.Semaphore(10)  # Max 10 concurrent requests
+# Semaphore to limit concurrent Chrome instances to 10
+_semaphore = asyncio.Semaphore(10)  # Max 10 concurrent Chrome instances
 
 
 class FetchRequest(BaseModel):
@@ -28,12 +27,10 @@ class FetchResponse(BaseModel):
     error: str | None
 
 
-def initialize_chrome():
-    """Initialize persistent Chrome driver"""
-    global _global_driver
-    
+def launch_fresh_chrome():
+    """Launch a fresh Chrome driver instance"""
     try:
-        print("[*] Initializing persistent Chrome driver...")
+        print("[*] Launching fresh Chrome driver...")
         
         options = uc.ChromeOptions()
         options.add_argument("--no-sandbox")
@@ -45,33 +42,27 @@ def initialize_chrome():
         options.add_argument("--no-first-run")
         options.add_argument("--window-size=1920,1080")
         
-        user_data_dir = '/tmp/chrome_profile_fastapi'
-        options.add_argument(f'--user-data-dir={user_data_dir}')
-        
-        _global_driver = uc.Chrome(
+        driver = uc.Chrome(
             options=options,
             version_main=None,
             use_subprocess=True
         )
         
-        _global_driver.set_page_load_timeout(100)
-        print("[+] Chrome driver initialized successfully")
-        return True
+        driver.set_page_load_timeout(100)
+        print("[+] Fresh Chrome driver launched successfully")
+        return driver
         
     except Exception as e:
-        print(f"[-] Failed to initialize Chrome driver: {e}")
-        return False
+        print(f"[-] Failed to launch Chrome driver: {e}")
+        return None
 
 
-def cleanup_chrome():
-    """Cleanup Chrome driver"""
-    global _global_driver
-    
+def close_chrome(driver):
+    """Close Chrome driver instance"""
     try:
-        if _global_driver:
+        if driver:
             print("[*] Closing Chrome driver...")
-            _global_driver.quit()
-            _global_driver = None
+            driver.quit()
             print("[+] Chrome driver closed")
     except Exception as e:
         print(f"[!] Error closing driver: {e}")
@@ -125,68 +116,55 @@ def bypass_cloudflare(driver, max_attempts=20):
     return False
 
 
-async def fetch_url_with_tab(url: str, timeout: int):
-    """Fetch URL in a new tab with Cloudflare bypass"""
-    global _global_driver
-    
-    if _global_driver is None:
-        return FetchResponse(
-            success=False,
-            html=None,
-            final_url=None,
-            cloudflare_bypassed=False,
-            error="Chrome driver not initialized"
-        )
-    
-    tab_handle = None
-    original_window = None
+async def fetch_url(url: str, timeout: int):
+    """Fetch URL using a fresh Chrome instance with Cloudflare bypass"""
+    driver = None
     
     try:
-        # Run Selenium operations in thread pool
+        # Launch fresh Chrome driver in thread pool
+        driver = await asyncio.to_thread(launch_fresh_chrome)
+        
+        if driver is None:
+            return FetchResponse(
+                success=False,
+                html=None,
+                final_url=None,
+                cloudflare_bypassed=False,
+                error="Failed to launch Chrome driver"
+            )
+        
         def _fetch():
-            nonlocal tab_handle, original_window
-            
-            # Store original window
-            original_window = _global_driver.current_window_handle
-            
-            # Open new tab
-            _global_driver.switch_to.new_window('tab')
-            tab_handle = _global_driver.current_window_handle
-            print(f"[*] Opened new tab: {tab_handle}")
-            
-            # Navigate to URL
             print(f"[*] Navigating to: {url}")
-            _global_driver.get(url)
+            driver.get(url)
             
             # Initial wait for page load
             time.sleep(3)
             
             # Check for Cloudflare and bypass if needed
             cloudflare_bypassed = False
-            page_source = _global_driver.page_source
+            page_source = driver.page_source
             
             if "Verifying you are human" in page_source or "Just a moment" in page_source:
                 max_attempts = getattr(Cofiguration, 'cloudflare_max_attempts', 20)
-                cloudflare_bypassed = bypass_cloudflare(_global_driver, max_attempts)
+                cloudflare_bypassed = bypass_cloudflare(driver, max_attempts)
             
             # Wait for remaining timeout
             start_time = time.time()
             while time.time() - start_time < timeout:
                 time.sleep(1)
                 # Check if page is still loading
-                ready_state = _global_driver.execute_script("return document.readyState")
+                ready_state = driver.execute_script("return document.readyState")
                 if ready_state == "complete":
                     break
             
             # Get final HTML and URL
-            final_html = _global_driver.page_source
-            final_url = _global_driver.current_url
+            final_html = driver.page_source
+            final_url = driver.current_url
             
             return final_html, final_url, cloudflare_bypassed
         
-        # Execute in thread pool to avoid blocking event loop
-        result = await asyncio.to_thread(_fetch)
-        html, final_url, cloudflare_bypassed = result
+        # Execute fetch in thread pool
+        html, final_url, cloudflare_bypassed = await asyncio.to_thread(_fetch)
         
         return FetchResponse(
             success=True,
@@ -199,44 +177,18 @@ async def fetch_url_with_tab(url: str, timeout: int):
     except Exception as e:
         print(f"[-] Error fetching URL: {e}")
         
-        # Try to get partial content
-        try:
-            partial_html = await asyncio.to_thread(lambda: _global_driver.page_source)
-            partial_url = await asyncio.to_thread(lambda: _global_driver.current_url)
-            
-            return FetchResponse(
-                success=False,
-                html=partial_html,
-                final_url=partial_url,
-                cloudflare_bypassed=False,
-                error=str(e)
-            )
-        except:
-            return FetchResponse(
-                success=False,
-                html=None,
-                final_url=None,
-                cloudflare_bypassed=False,
-                error=str(e)
-            )
+        return FetchResponse(
+            success=False,
+            html=None,
+            final_url=None,
+            cloudflare_bypassed=False,
+            error=str(e)
+        )
     
     finally:
-        # Always close the tab
-        try:
-            if tab_handle:
-                def _close_tab():
-                    if tab_handle in _global_driver.window_handles:
-                        _global_driver.switch_to.window(tab_handle)
-                        _global_driver.close()
-                        print(f"[*] Closed tab: {tab_handle}")
-                    
-                    # Switch back to original window if it exists
-                    if original_window and original_window in _global_driver.window_handles:
-                        _global_driver.switch_to.window(original_window)
-                
-                await asyncio.to_thread(_close_tab)
-        except Exception as e:
-            print(f"[!] Error closing tab: {e}")
+        # Always close the driver
+        if driver:
+            await asyncio.to_thread(close_chrome, driver)
 
 
 @asynccontextmanager
@@ -244,21 +196,12 @@ async def lifespan(app: FastAPI):
     """Startup and shutdown events"""
     # Startup
     print("[*] Starting FastAPI server...")
-    if not initialize_chrome():
-        print("[-] Failed to initialize Chrome, server may not work properly")
-    
-    # Setup cleanup handlers
-    atexit.register(cleanup_chrome)
-    signal.signal(signal.SIGINT, lambda sig, frame: (cleanup_chrome(), exit(0)))
-    signal.signal(signal.SIGTERM, lambda sig, frame: (cleanup_chrome(), exit(0)))
-    
-    print("[+] Server ready to accept requests")
+    print("[+] Server ready to accept requests (launching fresh Chrome per request)")
     
     yield
     
     # Shutdown
     print("[*] Shutting down server...")
-    cleanup_chrome()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -271,14 +214,17 @@ async def fetch_page(request: FetchRequest):
     
     - **url**: The URL to fetch
     - **timeout**: Timeout in seconds (default: 30)
+    
+    Each request launches a fresh Chrome instance, allowing true parallel processing
+    up to 10 concurrent requests.
     """
-    async with _semaphore:  # Limit to 10 concurrent requests
+    async with _semaphore:  # Limit to 10 concurrent Chrome instances
         print(f"[*] Received request for URL: {request.url} (timeout: {request.timeout}s)")
-        response = await fetch_url_with_tab(request.url, request.timeout)
+        response = await fetch_url(request.url, request.timeout)
         print(f"[+] Request completed - Success: {response.success}")
         return response
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=3000)
+    uvicorn.run(app, host="0.0.0.0", port=8000)

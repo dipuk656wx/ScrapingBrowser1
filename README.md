@@ -4,8 +4,8 @@ A FastAPI server that manages a persistent Chrome instance to fetch web pages wi
 
 ## Features
 
-- **Persistent Chrome Instance**: Single Chrome browser runs for the lifetime of the server
-- **Concurrent Tab Management**: Each request gets its own tab, up to 10 concurrent requests
+- **Fresh Chrome per Request**: Each request launches its own Chrome instance for complete isolation
+- **True Parallel Processing**: Up to 10 concurrent Chrome instances for simultaneous requests
 - **Cloudflare Bypass**: Automatic detection and bypass using Tab+Space technique
 - **Timeout Handling**: Returns partial content if page doesn't fully load within timeout
 - **Simple API**: Single POST endpoint for fetching pages
@@ -110,22 +110,22 @@ python3 test_client.py
 
 ## How It Works
 
-1. **Server Startup**: Initializes a single persistent Chrome instance
-2. **Request Received**: Acquires semaphore slot (max 10 concurrent)
-3. **New Tab**: Opens a new tab in the persistent Chrome browser
-4. **Navigate**: Loads the requested URL
-5. **Cloudflare Check**: Detects and bypasses Cloudflare challenge if present
-6. **Wait**: Waits for page to load or timeout
-7. **Extract**: Gets HTML content and final URL
-8. **Cleanup**: Closes the tab and releases semaphore slot
-9. **Response**: Returns result to client
+1. **Request Received**: Acquires semaphore slot (max 10 concurrent Chrome instances)
+2. **Launch Chrome**: Launches a fresh, dedicated Chrome instance for this request
+3. **Navigate**: Loads the requested URL
+4. **Cloudflare Check**: Detects and bypasses Cloudflare challenge if present
+5. **Wait**: Waits for page to load or timeout
+6. **Extract**: Gets HTML content and final URL
+7. **Cleanup**: Closes the Chrome instance immediately
+8. **Response**: Returns result to client
 
 ## Concurrency
 
-- Maximum 10 concurrent requests handled via `asyncio.Semaphore`
-- Each request operates in its own browser tab
-- Tabs are automatically cleaned up after each request
-- Chrome instance persists across all requests
+- Maximum 10 concurrent Chrome instances via `asyncio.Semaphore`
+- Each request gets its own isolated Chrome process
+- True parallel processing—all requests run simultaneously
+- Chrome instances are automatically cleaned up after each request
+- No state sharing between requests
 
 ## Error Handling
 
@@ -151,7 +151,5 @@ If detected, it uses the Tab+Space technique:
 
 Press `Ctrl+C` to gracefully shutdown. The server will:
 1. Stop accepting new requests
-2. Wait for ongoing requests to complete
-3. Close all browser tabs
-4. Quit the Chrome driver
-5. Exit cleanly
+2. Wait for ongoing requests to complete (all Chrome instances shut down)
+3. Exit cleanly
